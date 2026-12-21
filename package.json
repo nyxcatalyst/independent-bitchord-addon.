@@ -1,16 +1,12 @@
+
 {
-  "name": "independent-bitchord-cloudflare",
-  "version": "1.0.1",
-  "private": true,
+  "name": "independent-bitchord-addon",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev",
     "deploy": "wrangler deploy"
   },
-  "dependencies": {
-    "express": "^4.21.2"
-  },
   "devDependencies": {
-    "wrangler": "^4.54.0"
+    "wrangler": "^4.0.0"
   }
 }
