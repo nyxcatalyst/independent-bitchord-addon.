@@ -2,8 +2,5 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "independent-bitchord-gateway",
   "main": "src/index.js",
-  "compatibility_date": "2026-12-21",
-  "compatibility_flags": [
-    "nodejs_compat"
-  ]
+  "compatibility_date": "2026-12-21"
 }
