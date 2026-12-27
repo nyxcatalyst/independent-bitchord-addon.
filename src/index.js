@@ -23,7 +23,7 @@ const CORS_HEADERS = {
 const manifest = {
   id: "independent-bitchord-gateway",
   name: NAME,
-  version: "1.0.1",
+  version: "1.1.0",
   description: "Searches openly licensed Internet Archive audio and resolves original file URLs.",
   resources: ["search", "stream"],
   types: ["track"],
@@ -183,21 +183,89 @@ function isSupportedAudioFile(file) {
   return Boolean(detectFormat(file));
 }
 
-function chooseAudioFile(metadata, quality = "auto") {
+function words(value) {
+  return String(value || "").normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+}
+
+// How much of the wanted title appears in this file's own title (0 to 1).
+function titleScore(file, wanted) {
+  const want = words(wanted);
+  if (want.length === 0) return 0;
+  const name = String(file.name || "").split("/").pop().replace(/\.[^.]+$/, "");
+  const have = new Set(words(`${firstString(file.title)} ${name}`));
+  return want.filter(w => have.has(w)).length / want.length;
+}
+
+function is24Bit(file) {
+  return /24\s*bit/i.test(String(file.format || ""));
+}
+
+// Reads sample rate, bit depth and channels from the FLAC STREAMINFO header.
+async function probeFlac(streamUrl) {
+  try {
+    const response = await fetch(streamUrl, {
+      headers: { Range: "bytes=0-41" },
+      signal: AbortSignal.timeout(5000)
+    });
+    if (!response.ok || !response.body) return null;
+    const reader = response.body.getReader();
+    const b = new Uint8Array(42);
+    let have = 0;
+    while (have < 42) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const part = value.subarray(0, 42 - have);
+      b.set(part, have);
+      have += part.length;
+    }
+    reader.cancel().catch(() => {});
+    if (have < 42 || String.fromCharCode(...b.subarray(0, 4)) !== "fLaC" || (b[4] & 0x7f) !== 0) return null;
+    const sampleRate = (b[18] << 12) | (b[19] << 4) | (b[20] >> 4);
+    const channels = ((b[20] >> 1) & 7) + 1;
+    const bitDepth = (((b[20] & 1) << 4) | (b[21] >> 4)) + 1;
+    return sampleRate ? { sampleRate, bitDepth, channels } : null;
+  } catch {
+    return null;
+  }
+}
+
+async function flacDetails(streamUrl, file) {
+  const info = await probeFlac(streamUrl);
+  if (!info) return { audioQuality: "LOSSLESS" };
+  const seconds = parseDuration(file.length);
+  const bitrate = seconds && Number(file.size) ? Math.round(Number(file.size) * 8 / seconds) : undefined;
+  const hiRes = info.bitDepth > 16 || info.sampleRate > 48000;
+  return { ...info, ...(bitrate ? { bitrate } : {}), audioQuality: hiRes ? "HI_RES_LOSSLESS" : "LOSSLESS" };
+}
+
+function downloadUrl(identifier, filename) {
+  return `${DOWNLOAD_URL}/${encodeURIComponent(identifier)}/${encodePath(filename)}`;
+}
+
+function chooseAudioFile(metadata, quality = "auto", wanted = "", strict = false) {
   const license = getLicenseUrl(metadata?.metadata);
   if (!isLicenseOk(license)) return null;
 
   const files = (metadata.files || []).filter(isSupportedAudioFile);
   if (files.length === 0) return null;
 
+  // Best title match first, then 24-bit, then size.
+  const rank = (a, b) =>
+    titleScore(b, wanted) - titleScore(a, wanted) ||
+    Number(is24Bit(b)) - Number(is24Bit(a)) ||
+    bySizeDesc(a, b);
+  // With a known song title, never return an unrelated file from the same album.
+  const matches = f => !strict || titleScore(f, wanted) >= 0.6;
+
   // Report FLAC only when the original archive file is FLAC.
   const originalFlac = files
-    .filter(f => isOriginalFile(f) && detectFormat(f) === "flac")
-    .sort(bySizeDesc);
+    .filter(f => isOriginalFile(f) && detectFormat(f) === "flac" && matches(f))
+    .sort(rank);
 
   const originalLossy = files
-    .filter(f => isOriginalFile(f) && detectFormat(f) !== "flac")
-    .sort(bySizeDesc);
+    .filter(f => isOriginalFile(f) && detectFormat(f) !== "flac" && matches(f))
+    .sort(rank);
 
   if (quality === "lossless") {
     return originalFlac[0] || null;
@@ -236,7 +304,7 @@ function trackFrom(identifier, metadata, file) {
 function buildSearchQuery(q, title, artist, quality = "auto") {
   const clauses = ["mediatype:audio", "licenseurl:*"];
   if (quality === "lossless") {
-    clauses.push("format:Flac");
+    clauses.push('format:(Flac OR "24bit Flac")');
   }
   const titleTerms = queryTerms(title);
   const artistTerms = queryTerms(artist);
@@ -330,8 +398,8 @@ async function handleSearch(url) {
     const settled = await Promise.allSettled(
       candidates.map(async doc => {
         const metadata = await getItem(doc.identifier);
-        const file = chooseAudioFile(metadata, quality);
-        return file ? trackFrom(doc.identifier, metadata, file) : null;
+        const file = chooseAudioFile(metadata, quality, rawTitle || rawQ, Boolean(rawTitle));
+        return file ? { identifier: doc.identifier, metadata, file } : null;
       })
     );
 
@@ -343,7 +411,15 @@ async function handleSearch(url) {
       }
     }
 
-    return jsonResponse({ tracks });
+    // Probe only the first few FLACs to stay within Workers subrequest limits.
+    let probes = 0;
+    const detailed = await Promise.all(tracks.map(async ({ identifier, metadata, file }) => {
+      const track = trackFrom(identifier, metadata, file);
+      if (track.format !== "flac" || probes++ >= 8) return track;
+      return { ...track, ...(await flacDetails(downloadUrl(identifier, file.name), file)) };
+    }));
+
+    return jsonResponse({ tracks: detailed });
   } catch {
     return jsonResponse(
       { tracks: [], error: "The catalogue is temporarily unavailable." },
@@ -387,12 +463,16 @@ async function handleStream(encodedId, url) {
       return jsonResponse({ error: "Lossless source unavailable for this track." }, 404);
     }
 
-    const streamUrl = `${DOWNLOAD_URL}/${encodeURIComponent(decoded.identifier)}/${encodePath(decoded.filename)}`;
+    const streamUrl = downloadUrl(decoded.identifier, decoded.filename);
+    const details = isFlac ? await flacDetails(streamUrl, file) : { audioQuality: "HIGH" };
 
     return jsonResponse({
       url: streamUrl,
       format,
-      quality: isFlac ? "Lossless (source FLAC)" : "High (source file)",
+      ...details,
+      quality: !isFlac ? "High (source file)"
+        : details.sampleRate ? `${details.audioQuality === "HI_RES_LOSSLESS" ? "Hi-Res Lossless" : "Lossless"} (${details.bitDepth}-bit / ${details.sampleRate / 1000} kHz FLAC)`
+        : "Lossless (source FLAC)",
       ...(isFlac ? { codec: "flac", container: "flac" } : {}),
       mimeType: mimeTypeForFormat(format),
       manifest: "none",
